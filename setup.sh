@@ -121,13 +121,26 @@ fi
 
 INIT_PASS="$(openssl rand -hex 12)"
 if [[ -f "$XRAY_CONF" ]] && jq -e '.inbounds[0].settings.accounts | length > 0' "$XRAY_CONF" >/dev/null 2>&1; then
-  echo "Existing Xray SOCKS5 accounts preserved."
+  echo "Existing Xray SOCKS5 accounts preserved; applying IPv4 DNS cache & QUIC block..."
   INIT_USER="$(jq -r '.inbounds[0].settings.accounts[0].user' "$XRAY_CONF")"
   INIT_PASS="$(jq -r '.inbounds[0].settings.accounts[0].pass' "$XRAY_CONF")"
+  jq '
+    .dns = { "servers": ["1.1.1.1", "8.8.8.8"], "queryStrategy": "UseIPv4" }
+    | .inbounds[0].sniffing = { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true }
+    | .outbounds[0].settings = { "domainStrategy": "UseIPv4" }
+    | .routing.rules = [
+        { "type": "field", "ip": ["geoip:private"], "outboundTag": "block" },
+        { "type": "field", "network": "udp", "port": "443", "outboundTag": "block" }
+      ]
+  ' "$XRAY_CONF" > "${TMP_DIR}/config.json"
 else
   cat > "${TMP_DIR}/config.json" <<EOF
 {
   "log": { "loglevel": "warning" },
+  "dns": {
+    "servers": ["1.1.1.1", "8.8.8.8"],
+    "queryStrategy": "UseIPv4"
+  },
   "inbounds": [{
     "listen": "127.0.0.1",
     "port": 10808,
@@ -136,22 +149,35 @@ else
       "auth": "password",
       "accounts": [{ "user": "${INIT_USER}", "pass": "${INIT_PASS}" }],
       "udp": true
+    },
+    "sniffing": {
+      "enabled": true,
+      "destOverride": ["http", "tls", "quic"],
+      "routeOnly": true
     }
   }],
   "outbounds": [
-    { "protocol": "freedom", "tag": "direct" },
+    {
+      "protocol": "freedom",
+      "tag": "direct",
+      "settings": { "domainStrategy": "UseIPv4" }
+    },
     { "protocol": "blackhole", "tag": "block" }
   ],
   "routing": {
     "domainStrategy": "IPIfNonMatch",
-    "rules": [{ "type": "field", "ip": ["geoip:private"], "outboundTag": "block" }]
+    "rules": [
+      { "type": "field", "ip": ["geoip:private"], "outboundTag": "block" },
+      { "type": "field", "network": "udp", "port": "443", "outboundTag": "block" }
+    ]
   }
 }
 EOF
-  xray run -test -config "${TMP_DIR}/config.json" >/dev/null
-  mkdir -p "$(dirname "$XRAY_CONF")"
-  install -m 644 "${TMP_DIR}/config.json" "$XRAY_CONF"
 fi
+
+xray run -test -config "${TMP_DIR}/config.json" >/dev/null
+mkdir -p "$(dirname "$XRAY_CONF")"
+install -m 644 "${TMP_DIR}/config.json" "$XRAY_CONF"
 
 systemctl enable --now xray
 systemctl restart xray
